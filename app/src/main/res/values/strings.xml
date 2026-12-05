@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MacroMusic</string>
+    <string name="notification_channel_name">Audio Extraction</string>
+    <string name="notification_channel_description">Background audio stream extraction status</string>
+    <string name="notification_title_extracting">Extracting audio</string>
+    <string name="notification_text_extracting">Searching: %1$s</string>
+    <string name="notification_text_extracting_default">Extracting audio stream…</string>
+    <string name="notification_title_updating">Updating yt-dlp</string>
+    <string name="notification_text_updating">Checking for stable yt-dlp updates…</string>
+</resources>
