@@ -113,7 +113,8 @@ class AudioExtractionService : Service() {
             context = this,
             query = query,
             title = title,
-            rawService = rawService
+            rawService = rawService,
+            onProgress = { message -> updateProgressNotification(title, message) }
         )
         extractionResult.fold(
             onSuccess = { audioUrl ->
@@ -140,7 +141,9 @@ class AudioExtractionService : Service() {
     }
 
     private suspend fun handleUpdateYtDlp() {
-        val updateResult = YoutubeDlManager.updateYtDlp(this)
+        val updateResult = YoutubeDlManager.updateYtDlp(this) { message ->
+            updateProgressNotification(null, message)
+        }
         updateResult.fold(
             onSuccess = { status ->
                 MacroMusicContract.sendUpdateResult(
@@ -184,6 +187,20 @@ class AudioExtractionService : Service() {
         } catch (_: SecurityException) {
             false
         }
+    }
+
+    private fun updateProgressNotification(title: String?, message: String) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_music)
+            .setContentTitle(title?.takeIf { it.isNotBlank() } ?: getString(R.string.app_name))
+            .setContentText(message)
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .build()
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
     }
 
     private fun completeTask() {
