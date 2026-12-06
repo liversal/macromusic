@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <queries>
+        <package android:name="org.videolan.vlc" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="http" />
