@@ -26,8 +26,11 @@ object YoutubeDlManager {
 
     private data class StreamCandidate(
         val url: String,
-        val priority: Int,
-        val bitrate: Double
+        val formatId: String,
+        val group: Int,
+        val bitrate: Double,
+        val height: Int,
+        val totalBitrate: Double
     )
 
     suspend fun ensureInitialized(context: Context) {
@@ -81,19 +84,19 @@ object YoutubeDlManager {
         val failures = mutableListOf<String>()
         var rememberedVideoUrl: String? = null
 
-        // Pass 1: one lightweight metadata request using Android VR and iOS clients.
+        // Pass 1: let yt-dlp choose its default YouTube client.
         onProgress("Recherche rapide...")
         val firstVideo = try {
             val response = executeYoutubeJson(
                 context = context,
                 query = query,
-                playerClients = "android_vr,ios"
+                extractorArgs = null
             )
             parseVideoObject(response.out)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            failures += "Passe 1 (android_vr,ios): ${errorText(e)}"
+            failures += "Passe 1 (clients par défaut): ${errorText(e)}"
             null
         }
 
@@ -102,7 +105,7 @@ object YoutubeDlManager {
             val candidates = extractStreamCandidates(firstVideo)
 
             if (candidates.isEmpty()) {
-                failures += "Passe 1 (android_vr,ios): aucun format audio exploitable dans le JSON"
+                failures += "Passe 1 (clients par défaut): aucun format audio exploitable dans le JSON"
             } else {
                 val validUrl = validateCandidates(
                     candidates = candidates,
@@ -116,7 +119,7 @@ object YoutubeDlManager {
             }
         }
 
-        // Pass 2: do not repeat a search; retry only with the remembered video URL.
+        // Pass 2: retry the remembered direct video URL, without repeating title search.
         val fallbackUrl = rememberedVideoUrl
             ?: originalTitle.trim().takeIf { isDirectYoutubeUrl(it) }
 
@@ -126,20 +129,20 @@ object YoutubeDlManager {
                 val response = executeYoutubeJson(
                     context = context,
                     query = fallbackUrl,
-                    playerClients = "tv,web_safari"
+                    extractorArgs = "youtube:player_client=web_embedded,android_vr,android"
                 )
                 parseVideoObject(response.out)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failures += "Passe 2 (tv,web_safari): ${errorText(e)}"
+                failures += "Passe 2 (web_embedded,android_vr,android): ${errorText(e)}"
                 null
             }
 
             if (secondVideo != null) {
                 val candidates = extractStreamCandidates(secondVideo)
                 if (candidates.isEmpty()) {
-                    failures += "Passe 2 (tv,web_safari): aucun format audio exploitable dans le JSON"
+                    failures += "Passe 2 (web_embedded,android_vr,android): aucun format audio exploitable dans le JSON"
                 } else {
                     val validUrl = validateCandidates(
                         candidates = candidates,
@@ -166,10 +169,12 @@ object YoutubeDlManager {
     private suspend fun executeYoutubeJson(
         context: Context,
         query: String,
-        playerClients: String
+        extractorArgs: String?
     ) = withContext(Dispatchers.IO) {
         val request = newRequest(context, query).apply {
-            addOption("--extractor-args", "youtube:player_client=$playerClients")
+            if (!extractorArgs.isNullOrBlank()) {
+                addOption("--extractor-args", extractorArgs)
+            }
             addOption("-J")
         }
         YoutubeDL.getInstance().execute(request)
@@ -205,7 +210,9 @@ object YoutubeDlManager {
 
     private fun extractStreamCandidates(video: JSONObject): List<StreamCandidate> {
         val formats = video.optJSONArray("formats") ?: return emptyList()
-        val candidates = mutableListOf<StreamCandidate>()
+        val group1 = mutableListOf<StreamCandidate>()
+        val group2 = mutableListOf<StreamCandidate>()
+        val group3 = mutableListOf<StreamCandidate>()
 
         for (index in 0 until formats.length()) {
             val format = formats.optJSONObject(index) ?: continue
@@ -215,40 +222,84 @@ object YoutubeDlManager {
             val audioCodec = format.optString("acodec", "").trim()
             if (audioCodec.isEmpty() || audioCodec.equals("none", ignoreCase = true)) continue
 
-            val hasVideoCodec = format.has("vcodec") && !format.isNull("vcodec")
-            val videoCodec = if (hasVideoCodec) {
+            val videoCodec = if (format.has("vcodec") && !format.isNull("vcodec")) {
                 format.optString("vcodec", "").trim()
             } else {
                 ""
             }
-            val audioOnly = !hasVideoCodec || videoCodec.equals("none", ignoreCase = true)
+            val audioOnly = videoCodec.isEmpty() ||
+                videoCodec.equals("none", ignoreCase = true)
 
             val extension = format.optString("ext", "").trim().lowercase(Locale.ROOT)
             val protocol = format.optString("protocol", "").trim().lowercase(Locale.ROOT)
             val isHls = protocol == "m3u8_native" || url.contains(".m3u8", ignoreCase = true)
-            val preferredAudioOnly = audioOnly && (extension == "m4a" || isHls)
+            val formatId = format.optString("format_id", "").trim().ifEmpty { "unknown" }
+            val audioBitrate = format.optDouble("abr", 0.0)
+                .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val totalBitrate = format.optDouble("tbr", Double.MAX_VALUE)
+                .takeIf { it.isFinite() && it >= 0.0 } ?: Double.MAX_VALUE
+            val height = format.optInt("height", Int.MAX_VALUE)
+                .takeIf { it > 0 } ?: Int.MAX_VALUE
 
-            val priority = when {
-                preferredAudioOnly -> 0
-                audioOnly -> 1
-                else -> 2
+            when {
+                audioOnly && (extension == "m4a" || isHls) -> {
+                    group1 += StreamCandidate(
+                        url = url,
+                        formatId = formatId,
+                        group = 1,
+                        bitrate = audioBitrate,
+                        height = height,
+                        totalBitrate = totalBitrate
+                    )
+                }
+
+                audioOnly -> {
+                    group2 += StreamCandidate(
+                        url = url,
+                        formatId = formatId,
+                        group = 2,
+                        bitrate = audioBitrate,
+                        height = height,
+                        totalBitrate = totalBitrate
+                    )
+                }
+
+                protocol == "https" || protocol == "http" || protocol == "m3u8_native" -> {
+                    group3 += StreamCandidate(
+                        url = url,
+                        formatId = formatId,
+                        group = 3,
+                        bitrate = audioBitrate,
+                        height = height,
+                        totalBitrate = totalBitrate
+                    )
+                }
             }
-            val bitrate = format.optDouble("abr", 0.0).takeIf { it.isFinite() } ?: 0.0
-
-            candidates += StreamCandidate(
-                url = url,
-                priority = priority,
-                bitrate = bitrate
-            )
         }
 
-        return candidates
-            .distinctBy { it.url }
-            .sortedWith(
-                compareBy<StreamCandidate> { it.priority }
-                    .thenByDescending { it.bitrate }
+        val sortedGroups = listOf(
+            group1.distinctBy { it.url }.sortedByDescending { it.bitrate },
+            group2.distinctBy { it.url }.sortedByDescending { it.bitrate },
+            group3.distinctBy { it.url }.sortedWith(
+                compareBy<StreamCandidate> { it.height }
+                    .thenBy { it.totalBitrate }
             )
-            .take(MAX_STREAM_CANDIDATES)
+        )
+
+        // Select up to two unique URLs per group, deduplicating across groups.
+        val selected = mutableListOf<StreamCandidate>()
+        val selectedUrls = mutableSetOf<String>()
+        for (groupCandidates in sortedGroups) {
+            var groupCount = 0
+            for (candidate in groupCandidates) {
+                if (candidate.url in selectedUrls) continue
+                selected += candidate
+                selectedUrls += candidate.url
+                groupCount += 1
+                if (groupCount >= MAX_CANDIDATES_PER_GROUP) break
+            }
+        }
+        return selected.take(MAX_TOTAL_CANDIDATES)
     }
 
     private suspend fun validateCandidates(
@@ -266,11 +317,11 @@ object YoutubeDlManager {
                 if (responseCode in 200..299) {
                     return candidate.url.trim()
                 }
-                failures += "$passLabel, candidat ${index + 1}: HTTP $responseCode"
+                failures += "$passLabel ${candidate.formatId}: HTTP $responseCode"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failures += "$passLabel, candidat ${index + 1}: ${errorText(e)}"
+                failures += "$passLabel ${candidate.formatId}: ${errorText(e)}"
             }
         }
         return null
@@ -422,5 +473,6 @@ object YoutubeDlManager {
         return error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.toString()
     }
 
-    private const val MAX_STREAM_CANDIDATES = 4
+    private const val MAX_CANDIDATES_PER_GROUP = 2
+    private const val MAX_TOTAL_CANDIDATES = 6
 }
