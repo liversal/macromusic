@@ -5,9 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
+import android.content.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -109,10 +109,16 @@ class AudioExtractionService : Service() {
             return
         }
 
-        val extractionResult = YoutubeDlManager.extractAudioUrl(this, query)
+        val extractionResult = YoutubeDlManager.extractAudioUrl(
+            context = this,
+            query = query,
+            title = title,
+            rawService = rawService
+        )
         extractionResult.fold(
             onSuccess = { audioUrl ->
-                val openedInPlayer = playerPackage != null && tryOpenInPlayer(audioUrl, playerPackage)
+                val openedInPlayer = playerPackage != null &&
+                    tryOpenInPlayer(audioUrl, playerPackage)
                 if (!openedInPlayer) {
                     MacroMusicContract.sendExtractionResult(
                         context = this,
@@ -156,28 +162,18 @@ class AudioExtractionService : Service() {
     }
 
     private fun tryOpenInPlayer(link: String, playerPackage: String): Boolean {
-        if (!isPackageInstalled(playerPackage)) {
-            return false
-        }
-
-        val playIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(link), "audio/*")
-            setPackage(playerPackage)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            packageManager.resolveActivity(
-                playIntent,
-                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
-            )
+        val playIntent = if (playerPackage == VLC_PACKAGE) {
+            Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse(link)
+                component = ComponentName(VLC_PACKAGE, VLC_VIDEO_ACTIVITY)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         } else {
-            @Suppress("DEPRECATION")
-            packageManager.resolveActivity(playIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        }
-
-        if (resolved == null) {
-            return false
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(link), "audio/*")
+                setPackage(playerPackage)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
 
         return try {
@@ -186,23 +182,6 @@ class AudioExtractionService : Service() {
         } catch (_: ActivityNotFoundException) {
             false
         } catch (_: SecurityException) {
-            false
-        }
-    }
-
-    private fun isPackageInstalled(packageName: String): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(
-                    packageName,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0)
-            }
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
             false
         }
     }
@@ -265,5 +244,8 @@ class AudioExtractionService : Service() {
     companion object {
         private const val CHANNEL_ID = "macromusic_extraction"
         private const val NOTIFICATION_ID = 1001
+        private const val VLC_PACKAGE = "org.videolan.vlc"
+        private const val VLC_VIDEO_ACTIVITY =
+            "org.videolan.vlc.gui.video.VideoPlayerActivity"
     }
 }
