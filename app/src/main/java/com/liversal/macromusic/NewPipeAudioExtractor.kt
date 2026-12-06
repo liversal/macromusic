@@ -4,7 +4,6 @@ import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
-import org.schabi.newpipe.extractor.exceptions.ExtractionException
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
@@ -142,11 +141,8 @@ object NewPipeAudioExtractor {
 
         val videoCandidates = videoStreams
             .asSequence()
-            .filter { it.isUrl && isHttpUrl(it.content.trim()) }
-            .sortedWith(
-                compareBy<VideoStream> { resolutionHeight(it.resolution) }
-                    .thenBy { it.format?.id ?: Int.MAX_VALUE }
-            )
+            .filter { it.isUrl && !it.isVideoOnly && isHttpUrl(it.content.trim()) }
+            .sortedBy { resolutionHeight(it.resolution) }
             .map { it.content.trim() }
             .toList()
 
