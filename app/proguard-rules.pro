@@ -1,3 +1,4 @@
-# Keep youtubedl-android library classes if minification is ever enabled
--keep class com.yausername.youtubedl_android.** { *; }
--keep class com.yausername.common.** { *; }
+# NewPipeExtractor uses Rhino for JavaScript execution in some services.
+-keep class org.mozilla.javascript.** { *; }
+-keep class org.mozilla.classfile.ClassFileWriter
+-dontwarn org.mozilla.javascript.tools.**
