@@ -24,12 +24,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_17)
-        }
-    }
-
     val releaseStoreFilePath = System.getenv("SIGNING_STORE_FILE")
     val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD")
     val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS")
@@ -77,6 +71,12 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
