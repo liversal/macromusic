@@ -33,7 +33,6 @@
 
     <application
         android:allowBackup="false"
-        android:extractNativeLibs="true"
         android:label="@string/app_name"
         android:supportsRtl="true">
 
@@ -43,7 +42,6 @@
             <intent-filter>
                 <action android:name="EXTRACT_AUDIO" />
                 <action android:name="com.liversal.macromusic.EXTRACT_AUDIO" />
-                <action android:name="com.liversal.macromusic.UPDATE_YTDLP" />
             </intent-filter>
         </receiver>
 
@@ -58,7 +56,6 @@
             <intent-filter>
                 <action android:name="EXTRACT_AUDIO" />
                 <action android:name="com.liversal.macromusic.EXTRACT_AUDIO" />
-                <action android:name="com.liversal.macromusic.UPDATE_YTDLP" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
