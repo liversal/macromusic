@@ -22,11 +22,20 @@ class OkHttpDownloader private constructor() : Downloader() {
         val requestHeaders = request.headers()
         val hasUserAgent = requestHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
         val bodyBytes = request.dataToSend()
-        val body = bodyBytes?.toRequestBody(null)
+        val method = request.httpMethod()
+        val body = when {
+            bodyBytes != null -> bodyBytes.toRequestBody(null)
+            method.equals("POST", ignoreCase = true) ||
+                method.equals("PUT", ignoreCase = true) ||
+                method.equals("PATCH", ignoreCase = true) ||
+                method.equals("PROPPATCH", ignoreCase = true) ||
+                method.equals("REPORT", ignoreCase = true) -> ByteArray(0).toRequestBody(null)
+            else -> null
+        }
 
         val okhttpRequest = okhttp3.Request.Builder()
             .url(request.url())
-            .method(request.httpMethod(), body)
+            .method(method, body)
             .apply {
                 if (!hasUserAgent) {
                     header(
