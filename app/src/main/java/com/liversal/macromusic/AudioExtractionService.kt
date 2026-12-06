@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -43,8 +44,7 @@ class AudioExtractionService : Service() {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
-        val isUpdate = MacroMusicContract.isUpdateAction(action)
-        val notification = buildNotification(isUpdate = isUpdate, title = title)
+        val notification = buildNotification(title)
         val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
@@ -60,15 +60,12 @@ class AudioExtractionService : Service() {
 
         serviceScope.launch {
             try {
-                when {
-                    isUpdate -> handleUpdateYtDlp()
-                    MacroMusicContract.isExtractAction(action) -> {
-                        handleExtraction(
-                            title = title,
-                            rawService = serviceName,
-                            playerPackage = playerPackage
-                        )
-                    }
+                if (MacroMusicContract.isExtractAction(action)) {
+                    handleExtraction(
+                        title = title,
+                        rawService = serviceName,
+                        playerPackage = playerPackage
+                    )
                 }
             } finally {
                 completeTask()
@@ -98,28 +95,16 @@ class AudioExtractionService : Service() {
             return
         }
 
-        val queryResult = MacroMusicContract.resolveQuery(title, rawService)
-        val query = queryResult.getOrElse { error ->
-            MacroMusicContract.sendExtractionResult(
-                context = this,
-                result = MacroMusicContract.RESULT_FAIL,
-                link = "",
-                error = extractErrorMessage(error)
-            )
-            return
-        }
-
-        val extractionResult = YoutubeDlManager.extractAudioUrl(
-            context = this,
-            query = query,
+        val extractionResult = NewPipeAudioExtractor.extractAudioUrl(
             title = title,
             rawService = rawService,
             onProgress = { message -> updateProgressNotification(title, message) }
         )
+
         extractionResult.fold(
             onSuccess = { audioUrl ->
                 val openedInPlayer = playerPackage != null &&
-                    tryOpenInPlayer(audioUrl, playerPackage)
+                    isPlayerInstalledAndOpen(audioUrl, playerPackage)
                 if (!openedInPlayer) {
                     MacroMusicContract.sendExtractionResult(
                         context = this,
@@ -140,31 +125,7 @@ class AudioExtractionService : Service() {
         )
     }
 
-    private suspend fun handleUpdateYtDlp() {
-        val updateResult = YoutubeDlManager.updateYtDlp(this) { message ->
-            updateProgressNotification(null, message)
-        }
-        updateResult.fold(
-            onSuccess = { status ->
-                MacroMusicContract.sendUpdateResult(
-                    context = this,
-                    result = MacroMusicContract.RESULT_SUCCESS,
-                    status = status?.name ?: "UNKNOWN",
-                    error = ""
-                )
-            },
-            onFailure = { error ->
-                MacroMusicContract.sendUpdateResult(
-                    context = this,
-                    result = MacroMusicContract.RESULT_FAIL,
-                    status = "",
-                    error = extractErrorMessage(error)
-                )
-            }
-        )
-    }
-
-    private fun tryOpenInPlayer(link: String, playerPackage: String): Boolean {
+    private fun isPlayerInstalledAndOpen(link: String, playerPackage: String): Boolean {
         val playIntent = if (playerPackage == VLC_PACKAGE) {
             Intent(Intent.ACTION_VIEW).apply {
                 data = Uri.parse(link)
@@ -179,10 +140,44 @@ class AudioExtractionService : Service() {
             }
         }
 
+        if (!isPlayerInstalled(playerPackage, playIntent)) return false
+
         return try {
             startActivity(playIntent)
             true
         } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun isPlayerInstalled(packageName: String, intent: Intent): Boolean {
+        return try {
+            if (packageName == VLC_PACKAGE) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.getPackageInfo(
+                        packageName,
+                        PackageManager.PackageInfoFlags.of(0)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.getPackageInfo(packageName, 0)
+                }
+                true
+            } else {
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.queryIntentActivities(
+                        intent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                }
+                resolved.any { it.activityInfo.packageName == packageName }
+            }
+        } catch (_: PackageManager.NameNotFoundException) {
             false
         } catch (_: SecurityException) {
             false
@@ -231,21 +226,16 @@ class AudioExtractionService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(isUpdate: Boolean, title: String?): Notification {
-        val contentTitle = if (isUpdate) {
-            getString(R.string.notification_title_updating)
+    private fun buildNotification(title: String?): Notification {
+        val contentText = if (!title.isNullOrEmpty()) {
+            getString(R.string.notification_text_extracting, title)
         } else {
-            getString(R.string.notification_title_extracting)
-        }
-        val contentText = when {
-            isUpdate -> getString(R.string.notification_text_updating)
-            !title.isNullOrEmpty() -> getString(R.string.notification_text_extracting, title)
-            else -> getString(R.string.notification_text_extracting_default)
+            getString(R.string.notification_text_extracting_default)
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_music)
-            .setContentTitle(contentTitle)
+            .setContentTitle(getString(R.string.notification_title_extracting))
             .setContentText(contentText)
             .setOngoing(true)
             .setSilent(true)
