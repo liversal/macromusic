@@ -4,6 +4,7 @@ import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
+import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
@@ -11,6 +12,7 @@ import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -34,63 +36,93 @@ object NewPipeAudioExtractor {
                 throw IllegalArgumentException(MacroMusicContract.ERROR_MISSING_TITLE)
             }
 
-            val streamingService: StreamingService
-            val streamUrl: String
+            val diagnostics = mutableListOf<String>()
 
             if (isHttpUrl(cleanTitle)) {
-                streamingService = NewPipe.getServiceByUrl(cleanTitle)
-                streamUrl = cleanTitle
-            } else {
-                streamingService = resolveService(rawService)
-                onProgress("Recherche du titre...")
-                val queryHandler = if (streamingService === ServiceList.YouTube) {
-                    streamingService.searchQHFactory.fromQuery(
-                        cleanTitle,
-                        listOf("videos"),
-                        null
-                    )
-                } else {
-                    streamingService.searchQHFactory.fromQuery(cleanTitle)
+                val streamingService = NewPipe.getServiceByUrl(cleanTitle)
+                onProgress("Extraction du flux audio...")
+                val streamInfo = StreamInfo.getInfo(streamingService, cleanTitle)
+                val validUrl = validateStreamInfo(
+                    streamInfo = streamInfo,
+                    resultNumber = null,
+                    resultCount = null,
+                    diagnostics = diagnostics,
+                    onProgress = onProgress
+                )
+
+                if (validUrl != null) {
+                    return@withContext Result.success(validUrl)
                 }
 
-                val searchInfo = SearchInfo.getInfo(streamingService, queryHandler)
-                val firstStream = searchInfo.relatedItems
-                    .orEmpty()
-                    .firstOrNull { it is StreamInfoItem } as? StreamInfoItem
-                    ?: throw IllegalStateException(
-                        "Aucun résultat vidéo trouvé pour « $cleanTitle » sur ${streamingService.serviceInfo.name}."
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Aucun flux valide pour l'URL directe. " +
+                            diagnostics.joinToString(" | ")
                     )
-                streamUrl = firstStream.url
+                )
             }
 
-            onProgress("Extraction du flux audio...")
-            val streamInfo = StreamInfo.getInfo(streamingService, streamUrl)
-            val candidates = buildCandidates(streamInfo.audioStreams, streamInfo.videoStreams, streamInfo.hlsUrl)
+            val streamingService = resolveService(rawService)
+            onProgress("Recherche du titre...")
+            val queryHandler = if (streamingService === ServiceList.YouTube) {
+                streamingService.searchQHFactory.fromQuery(
+                    cleanTitle,
+                    listOf("videos"),
+                    null
+                )
+            } else {
+                streamingService.searchQHFactory.fromQuery(cleanTitle)
+            }
+
+            val searchInfo = SearchInfo.getInfo(streamingService, queryHandler)
+            val candidates = searchInfo.relatedItems
+                .orEmpty()
+                .filterIsInstance<StreamInfoItem>()
+                .filter {
+                    it.streamType != StreamType.LIVE_STREAM &&
+                        it.streamType != StreamType.AUDIO_LIVE_STREAM
+                }
+                .take(MAX_SEARCH_RESULTS)
 
             if (candidates.isEmpty()) {
-                throw IllegalStateException("Aucun flux audio HTTP exploitable n'a été fourni par NewPipeExtractor.")
+                throw IllegalStateException(
+                    "Aucun résultat audio/vidéo exploitable trouvé pour « $cleanTitle » " +
+                        "sur ${streamingService.serviceInfo.name}."
+                )
             }
 
-            val failures = mutableListOf<String>()
-            for ((index, candidate) in candidates.take(MAX_CANDIDATES).withIndex()) {
-                onProgress("Validation du lien... (${index + 1}/${minOf(candidates.size, MAX_CANDIDATES)})")
+            for ((index, item) in candidates.withIndex()) {
+                val resultNumber = index + 1
+                onProgress("Extraction (résultat $resultNumber/${candidates.size})...")
+
                 try {
-                    val code = checkStreamUrl(candidate)
-                    if (code in 200..299) {
-                        return@withContext Result.success(candidate)
+                    val streamInfo = StreamInfo.getInfo(streamingService, item.url)
+                    val validUrl = validateStreamInfo(
+                        streamInfo = streamInfo,
+                        resultNumber = resultNumber,
+                        resultCount = candidates.size,
+                        diagnostics = diagnostics,
+                        onProgress = onProgress
+                    )
+
+                    if (validUrl != null) {
+                        return@withContext Result.success(validUrl)
                     }
-                    failures += "Candidat ${index + 1}: HTTP $code"
+
+                    if (diagnostics.none { it.startsWith("Résultat $resultNumber:") }) {
+                        diagnostics += "Résultat $resultNumber (${shortText(item.name)}): aucun lien HTTP valide"
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    failures += "Candidat ${index + 1}: ${errorText(e)}"
+                    diagnostics += "Résultat $resultNumber (${shortText(item.name)}): ${shortError(e)}"
                 }
             }
 
             Result.failure(
                 IllegalStateException(
-                    "Aucun flux audio valide après validation HTTP. " +
-                        failures.joinToString(" | ")
+                    "Aucun des ${candidates.size} premiers résultats n'a fourni de flux audio valide. " +
+                        diagnostics.joinToString(" | ")
                 )
             )
         } catch (e: CancellationException) {
@@ -98,6 +130,52 @@ object NewPipeAudioExtractor {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun validateStreamInfo(
+        streamInfo: StreamInfo,
+        resultNumber: Int?,
+        resultCount: Int?,
+        diagnostics: MutableList<String>,
+        onProgress: (String) -> Unit
+    ): String? {
+        val candidates = buildCandidates(
+            audioStreams = streamInfo.audioStreams,
+            videoStreams = streamInfo.videoStreams,
+            hlsUrl = streamInfo.hlsUrl
+        ).take(MAX_CANDIDATES)
+
+        if (candidates.isEmpty()) {
+            val prefix = resultNumber?.let { "Résultat $it: " }.orEmpty()
+            diagnostics += prefix + "aucun flux HTTP direct exploitable"
+            return null
+        }
+
+        for ((index, candidate) in candidates.withIndex()) {
+            val progress = if (resultNumber != null && resultCount != null) {
+                "Validation du lien (résultat $resultNumber/$resultCount, candidat ${index + 1}/${candidates.size})..."
+            } else {
+                "Validation du lien (candidat ${index + 1}/${candidates.size})..."
+            }
+            onProgress(progress)
+
+            try {
+                val responseCode = checkStreamUrl(candidate)
+                if (responseCode in 200..299) {
+                    return candidate
+                }
+
+                val prefix = resultNumber?.let { "Résultat $it: " }.orEmpty()
+                diagnostics += prefix + "candidat ${index + 1}: HTTP $responseCode"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val prefix = resultNumber?.let { "Résultat $it: " }.orEmpty()
+                diagnostics += prefix + "candidat ${index + 1}: ${shortError(e)}"
+            }
+        }
+
+        return null
     }
 
     private fun resolveService(rawService: String?): StreamingService {
@@ -108,7 +186,7 @@ object NewPipeAudioExtractor {
             "peertube" -> ServiceList.PeerTube
             "media.ccc.de" -> ServiceList.MediaCCC
             else -> throw IllegalArgumentException(
-                "Service non reconnu : '${rawService}'. Services pris en charge : youtube, soundcloud, bandcamp, peertube, media.ccc.de."
+                "Service non reconnu : '$rawService'. Services pris en charge : youtube, soundcloud, bandcamp, peertube, media.ccc.de."
             )
         }
     }
@@ -152,9 +230,9 @@ object NewPipeAudioExtractor {
             .map { it.content.trim() }
             .toList()
 
-        val all = (audioCandidates + videoCandidates + listOfNotNull(
+        val all = audioCandidates + videoCandidates + listOfNotNull(
             hlsUrl?.trim()?.takeIf { it.isNotEmpty() && isHttpUrl(it) }
-        ))
+        )
         return all.distinct()
     }
 
@@ -188,12 +266,26 @@ object NewPipeAudioExtractor {
             value.startsWith("https://", ignoreCase = true)
     }
 
-    private fun errorText(error: Throwable): String {
-        return error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.toString()
+    private fun shortError(error: Throwable): String {
+        val message = error.message
+            ?.lineSequence()
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: error.javaClass.simpleName
+        return message.take(MAX_ERROR_LENGTH)
+    }
+
+    private fun shortText(value: String?): String {
+        return value?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_ITEM_NAME_LENGTH)
+            ?: "titre inconnu"
     }
 
     private const val HTTP_TIMEOUT_MS = 3_000
     private const val MAX_CANDIDATES = 5
+    private const val MAX_SEARCH_RESULTS = 5
+    private const val MAX_ERROR_LENGTH = 180
+    private const val MAX_ITEM_NAME_LENGTH = 70
     private val RESOLUTION_REGEX = Regex("(\\d+)")
 }
 
@@ -204,7 +296,16 @@ object NewPipeInitializer {
     @Synchronized
     fun initialize() {
         if (initialized) return
-        NewPipe.init(OkHttpDownloader.instance, Localization.DEFAULT)
+
+        val locale = java.util.Locale.getDefault()
+        val localization = Localization.fromLocale(locale)
+        val countryCode = locale.country.takeIf { it.length == 2 } ?: "US"
+
+        NewPipe.init(
+            OkHttpDownloader.instance,
+            localization,
+            ContentCountry(countryCode)
+        )
         initialized = true
     }
 }
