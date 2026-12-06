@@ -7,6 +7,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      newpipe_version:
+        description: "Version ou commit JitPack de NewPipeExtractor, ex: v0.27.1"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -54,8 +59,15 @@ jobs:
 
       - name: Build signed release APK
         shell: bash
-        run: gradle --no-daemon assembleRelease
+        run: |
+          set -euo pipefail
+          if [ -n "${NEWPIPE_VERSION}" ]; then
+            gradle --no-daemon assembleRelease "-PnewpipeExtractorVersion=${NEWPIPE_VERSION}"
+          else
+            gradle --no-daemon assembleRelease
+          fi
         env:
+          NEWPIPE_VERSION: ${{ inputs.newpipe_version }}
           SIGNING_STORE_FILE: release.jks
           SIGNING_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.ALIAS }}
