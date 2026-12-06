@@ -1,8 +1,8 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
 plugins {
     id("com.android.application")
 }
+
+val newpipeVersion = providers.gradleProperty("newpipeExtractorVersion").orElse("v0.27.1").get()
 
 android {
     namespace = "com.liversal.macromusic"
@@ -14,21 +14,16 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
-
-        ndk {
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
-        }
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
+    kotlinOptions {
+        jvmTarget = "17"
     }
 
     val releaseStoreFilePath = System.getenv("SIGNING_STORE_FILE")
@@ -81,14 +76,10 @@ android {
     }
 }
 
-kotlin {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
-    }
-}
-
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:$newpipeVersion")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 }
