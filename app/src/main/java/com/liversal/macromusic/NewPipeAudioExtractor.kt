@@ -8,6 +8,7 @@ import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.VideoStream
@@ -141,7 +142,12 @@ object NewPipeAudioExtractor {
 
         val videoCandidates = videoStreams
             .asSequence()
-            .filter { it.isUrl && !it.isVideoOnly && isHttpUrl(it.content.trim()) }
+            .filter {
+                it.isUrl &&
+                    !it.isVideoOnly &&
+                    it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                    isHttpUrl(it.content.trim())
+            }
             .sortedBy { resolutionHeight(it.resolution) }
             .map { it.content.trim() }
             .toList()
