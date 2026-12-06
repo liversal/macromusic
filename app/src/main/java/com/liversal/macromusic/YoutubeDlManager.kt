@@ -406,5 +406,5 @@ object YoutubeDlManager {
     private const val MAX_SEARCH_HTML_CHARS = 2 * 1024 * 1024
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    private val VIDEO_ID_REGEX = Regex("\\"videoId\\":\\"([a-zA-Z0-9_-]{11})\\"")
+    private val VIDEO_ID_REGEX = Regex("\"videoId\":\"([a-zA-Z0-9_-]{11})\"")
 }
