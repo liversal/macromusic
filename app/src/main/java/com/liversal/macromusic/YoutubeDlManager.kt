@@ -8,14 +8,13 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 
 object YoutubeDlManager {
     private val initMutex = Mutex()
@@ -24,14 +23,7 @@ object YoutubeDlManager {
     @Volatile
     private var initialized: Boolean = false
 
-    private data class StreamCandidate(
-        val url: String,
-        val formatId: String,
-        val group: Int,
-        val bitrate: Double,
-        val height: Int,
-        val totalBitrate: Double
-    )
+
 
     suspend fun ensureInitialized(context: Context) {
         if (initialized) return
@@ -82,246 +74,183 @@ object YoutubeDlManager {
         onProgress: (String) -> Unit
     ): Result<String> {
         val failures = mutableListOf<String>()
-        var rememberedVideoUrl: String? = null
 
-        // Pass 1: let yt-dlp choose its default YouTube client.
-        onProgress("Recherche rapide...")
-        val firstVideo = try {
-            val response = executeYoutubeJson(
-                context = context,
-                query = query,
-                extractorArgs = null
-            )
-            parseVideoObject(response.out)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failures += "Passe 1 (clients par défaut): ${errorText(e)}"
-            null
-        }
+        // Resolve a title to a direct watch URL without invoking yt-dlp's JS deciphering.
+        val trimmedTitle = originalTitle.trim()
+        val isTitleSearch = !trimmedTitle.startsWith("http://", ignoreCase = true) &&
+            !trimmedTitle.startsWith("https://", ignoreCase = true)
 
-        if (firstVideo != null) {
-            rememberedVideoUrl = resolveVideoPageUrl(firstVideo, originalTitle)
-            val candidates = extractStreamCandidates(firstVideo)
-
-            if (candidates.isEmpty()) {
-                failures += "Passe 1 (clients par défaut): aucun format audio exploitable dans le JSON"
-            } else {
-                val validUrl = validateCandidates(
-                    candidates = candidates,
-                    passLabel = "Passe 1",
-                    onProgress = onProgress,
-                    failures = failures
-                )
-                if (validUrl != null) {
-                    return Result.success(validUrl)
-                }
-            }
-        }
-
-        // Pass 2: retry the remembered direct video URL, without repeating title search.
-        val fallbackUrl = rememberedVideoUrl
-            ?: originalTitle.trim().takeIf { isDirectYoutubeUrl(it) }
-
-        if (fallbackUrl != null) {
-            onProgress("Tentative de secours...")
-            val secondVideo = try {
-                val response = executeYoutubeJson(
-                    context = context,
-                    query = fallbackUrl,
-                    extractorArgs = "youtube:player_client=web_embedded,android_vr,android"
-                )
-                parseVideoObject(response.out)
+        val extractionTarget = if (isTitleSearch) {
+            onProgress("Recherche du titre...")
+            val directUrl = try {
+                searchYoutubeVideoUrl(trimmedTitle)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failures += "Passe 2 (web_embedded,android_vr,android): ${errorText(e)}"
+                failures += "Recherche native: ${errorText(e)}"
                 null
             }
 
-            if (secondVideo != null) {
-                val candidates = extractStreamCandidates(secondVideo)
-                if (candidates.isEmpty()) {
-                    failures += "Passe 2 (web_embedded,android_vr,android): aucun format audio exploitable dans le JSON"
-                } else {
-                    val validUrl = validateCandidates(
-                        candidates = candidates,
-                        passLabel = "Passe 2",
-                        onProgress = onProgress,
-                        failures = failures
-                    )
-                    if (validUrl != null) {
-                        return Result.success(validUrl)
-                    }
-                }
+            if (directUrl != null) {
+                directUrl
+            } else {
+                failures += "Recherche native: aucun ID vidéo trouvé; utilisation de ytsearch1 en repli"
+                query
             }
         } else {
-            failures += "Passe 2 ignorée : yt-dlp n'a fourni aucune URL directe de vidéo après la recherche"
+            trimmedTitle
+        }
+
+        // Pass 1: fast clients, skipping webpage/config retrieval.
+        onProgress("Extraction rapide...")
+        val firstUrls = try {
+            executeYoutubeGet(
+                context = context,
+                target = extractionTarget,
+                extractorArgs = "youtube:player_client=android_vr,web_embedded;player_skip=webpage,configs"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "Passe 1 (android_vr,web_embedded): ${errorText(e)}"
+            emptyList()
+        }
+
+        if (firstUrls.isEmpty()) {
+            failures += "Passe 1 (android_vr,web_embedded): aucune URL HTTP retournée par yt-dlp"
+        } else {
+            val validUrl = validateYoutubeUrls(
+                urls = firstUrls,
+                passLabel = "Passe 1",
+                onProgress = onProgress,
+                failures = failures
+            )
+            if (validUrl != null) return Result.success(validUrl)
+        }
+
+        // Pass 2: yt-dlp default client selection, against the same URL/search target.
+        onProgress("Extraction de secours...")
+        val secondUrls = try {
+            executeYoutubeGet(
+                context = context,
+                target = extractionTarget,
+                extractorArgs = null
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "Passe 2 (clients par défaut): ${errorText(e)}"
+            emptyList()
+        }
+
+        if (secondUrls.isEmpty()) {
+            failures += "Passe 2 (clients par défaut): aucune URL HTTP retournée par yt-dlp"
+        } else {
+            val validUrl = validateYoutubeUrls(
+                urls = secondUrls,
+                passLabel = "Passe 2",
+                onProgress = onProgress,
+                failures = failures
+            )
+            if (validUrl != null) return Result.success(validUrl)
         }
 
         return Result.failure(
             IllegalStateException(
-                "Aucun flux audio valide trouvé. " + failures.joinToString(separator = " | ")
+                "Aucun flux audio YouTube valide. " + failures.joinToString(separator = " | ")
             )
         )
     }
 
-    private suspend fun executeYoutubeJson(
+    private suspend fun searchYoutubeVideoUrl(title: String): String? = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            val encodedTitle = URLEncoder.encode(title, "UTF-8")
+            val searchUrl = URL(
+                "https://www.youtube.com/results?search_query=$encodedTitle&sp=EgIQAQ%3D%3D"
+            )
+            connection = searchUrl.openConnection() as HttpURLConnection
+            connection.requestMethod = "GET"
+            connection.connectTimeout = YOUTUBE_SEARCH_TIMEOUT_MS
+            connection.readTimeout = YOUTUBE_SEARCH_TIMEOUT_MS
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("User-Agent", BROWSER_USER_AGENT)
+            connection.setRequestProperty("Accept", "text/html")
+
+            if (connection.responseCode !in 200..299) {
+                return@withContext null
+            }
+
+            val html = connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                buildString {
+                    val buffer = CharArray(8192)
+                    var totalRead = 0
+                    while (totalRead < MAX_SEARCH_HTML_CHARS) {
+                        val count = reader.read(
+                            buffer,
+                            0,
+                            minOf(buffer.size, MAX_SEARCH_HTML_CHARS - totalRead)
+                        )
+                        if (count <= 0) break
+                        append(buffer, 0, count)
+                        totalRead += count
+                        if (VIDEO_ID_REGEX.containsMatchIn(this)) break
+                    }
+                }
+            }
+
+            val videoId = VIDEO_ID_REGEX.find(html)?.groupValues?.getOrNull(1)
+            videoId?.let { "https://www.youtube.com/watch?v=$it" }
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private suspend fun executeYoutubeGet(
         context: Context,
-        query: String,
+        target: String,
         extractorArgs: String?
-    ) = withContext(Dispatchers.IO) {
-        val request = newRequest(context, query).apply {
+    ): List<String> = withContext(Dispatchers.IO) {
+        val request = newRequest(context, target).apply {
+            addOption(
+                "-f",
+                "bestaudio[ext=m4a]/bestaudio,18/worst[acodec!=none][vcodec!=none]"
+            )
+            addOption("-g")
             if (!extractorArgs.isNullOrBlank()) {
                 addOption("--extractor-args", extractorArgs)
             }
-            addOption("-J")
         }
-        YoutubeDL.getInstance().execute(request)
+
+        val response = YoutubeDL.getInstance().execute(request)
+        response.out
+            .lineSequence()
+            .map { it.trim() }
+            .filter { isHttpUrl(it) }
+            .distinct()
+            .toList()
     }
 
-    private fun parseVideoObject(output: String): JSONObject {
-        val jsonStart = output.indexOf('{')
-        val jsonEnd = output.lastIndexOf('}')
-        if (jsonStart < 0 || jsonEnd < jsonStart) {
-            throw IllegalStateException("yt-dlp n'a renvoyé aucun objet JSON")
-        }
-
-        val root = JSONObject(output.substring(jsonStart, jsonEnd + 1))
-        val entries: JSONArray? = root.optJSONArray("entries")
-        if (entries != null && entries.length() > 0) {
-            return entries.optJSONObject(0)
-                ?: throw IllegalStateException("La première entrée JSON n'est pas une vidéo")
-        }
-        return root
-    }
-
-    private fun resolveVideoPageUrl(video: JSONObject, originalTitle: String): String? {
-        val webpageUrl = video.optString("webpage_url", "").trim()
-        if (isHttpUrl(webpageUrl)) return webpageUrl
-
-        val videoId = video.optString("id", "").trim()
-        if (videoId.isNotEmpty()) {
-            return "https://www.youtube.com/watch?v=$videoId"
-        }
-
-        return originalTitle.trim().takeIf { isDirectYoutubeUrl(it) }
-    }
-
-    private fun extractStreamCandidates(video: JSONObject): List<StreamCandidate> {
-        val formats = video.optJSONArray("formats") ?: return emptyList()
-        val group1 = mutableListOf<StreamCandidate>()
-        val group2 = mutableListOf<StreamCandidate>()
-        val group3 = mutableListOf<StreamCandidate>()
-
-        for (index in 0 until formats.length()) {
-            val format = formats.optJSONObject(index) ?: continue
-            val url = format.optString("url", "").trim()
-            if (!isHttpUrl(url)) continue
-
-            val audioCodec = format.optString("acodec", "").trim()
-            if (audioCodec.isEmpty() || audioCodec.equals("none", ignoreCase = true)) continue
-
-            val videoCodec = if (format.has("vcodec") && !format.isNull("vcodec")) {
-                format.optString("vcodec", "").trim()
-            } else {
-                ""
-            }
-            val audioOnly = videoCodec.isEmpty() ||
-                videoCodec.equals("none", ignoreCase = true)
-
-            val extension = format.optString("ext", "").trim().lowercase(Locale.ROOT)
-            val protocol = format.optString("protocol", "").trim().lowercase(Locale.ROOT)
-            val isHls = protocol == "m3u8_native" || url.contains(".m3u8", ignoreCase = true)
-            val formatId = format.optString("format_id", "").trim().ifEmpty { "unknown" }
-            val audioBitrate = format.optDouble("abr", 0.0)
-                .takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-            val totalBitrate = format.optDouble("tbr", Double.MAX_VALUE)
-                .takeIf { it.isFinite() && it >= 0.0 } ?: Double.MAX_VALUE
-            val height = format.optInt("height", Int.MAX_VALUE)
-                .takeIf { it > 0 } ?: Int.MAX_VALUE
-
-            when {
-                audioOnly && (extension == "m4a" || isHls) -> {
-                    group1 += StreamCandidate(
-                        url = url,
-                        formatId = formatId,
-                        group = 1,
-                        bitrate = audioBitrate,
-                        height = height,
-                        totalBitrate = totalBitrate
-                    )
-                }
-
-                audioOnly -> {
-                    group2 += StreamCandidate(
-                        url = url,
-                        formatId = formatId,
-                        group = 2,
-                        bitrate = audioBitrate,
-                        height = height,
-                        totalBitrate = totalBitrate
-                    )
-                }
-
-                protocol == "https" || protocol == "http" || protocol == "m3u8_native" -> {
-                    group3 += StreamCandidate(
-                        url = url,
-                        formatId = formatId,
-                        group = 3,
-                        bitrate = audioBitrate,
-                        height = height,
-                        totalBitrate = totalBitrate
-                    )
-                }
-            }
-        }
-
-        val sortedGroups = listOf(
-            group1.distinctBy { it.url }.sortedByDescending { it.bitrate },
-            group2.distinctBy { it.url }.sortedByDescending { it.bitrate },
-            group3.distinctBy { it.url }.sortedWith(
-                compareBy<StreamCandidate> { it.height }
-                    .thenBy { it.totalBitrate }
-            )
-        )
-
-        // Select up to two unique URLs per group, deduplicating across groups.
-        val selected = mutableListOf<StreamCandidate>()
-        val selectedUrls = mutableSetOf<String>()
-        for (groupCandidates in sortedGroups) {
-            var groupCount = 0
-            for (candidate in groupCandidates) {
-                if (candidate.url in selectedUrls) continue
-                selected += candidate
-                selectedUrls += candidate.url
-                groupCount += 1
-                if (groupCount >= MAX_CANDIDATES_PER_GROUP) break
-            }
-        }
-        return selected.take(MAX_TOTAL_CANDIDATES)
-    }
-
-    private suspend fun validateCandidates(
-        candidates: List<StreamCandidate>,
+    private suspend fun validateYoutubeUrls(
+        urls: List<String>,
         passLabel: String,
         onProgress: (String) -> Unit,
         failures: MutableList<String>
     ): String? {
-        for ((index, candidate) in candidates.withIndex()) {
-            onProgress("Validation du lien audio... (${index + 1}/${candidates.size})")
+        for ((index, url) in urls.withIndex()) {
+            onProgress("Vérification du flux... (${index + 1}/${urls.size})")
             try {
                 val responseCode = withContext(Dispatchers.IO) {
-                    checkStreamUrl(candidate.url)
+                    checkStreamUrl(url)
                 }
                 if (responseCode in 200..299) {
-                    return candidate.url.trim()
+                    return url.trim()
                 }
-                failures += "$passLabel ${candidate.formatId}: HTTP $responseCode"
+                failures += "$passLabel candidat ${index + 1}: HTTP $responseCode"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failures += "$passLabel ${candidate.formatId}: ${errorText(e)}"
+                failures += "$passLabel candidat ${index + 1}: ${errorText(e)}"
             }
         }
         return null
@@ -473,6 +402,9 @@ object YoutubeDlManager {
         return error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.toString()
     }
 
-    private const val MAX_CANDIDATES_PER_GROUP = 2
-    private const val MAX_TOTAL_CANDIDATES = 6
+    private const val YOUTUBE_SEARCH_TIMEOUT_MS = 4_000
+    private const val MAX_SEARCH_HTML_CHARS = 2 * 1024 * 1024
+    private const val BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private val VIDEO_ID_REGEX = Regex("\\"videoId\\":\\"([a-zA-Z0-9_-]{11})\\"")
 }
